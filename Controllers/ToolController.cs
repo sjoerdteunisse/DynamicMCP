@@ -1,33 +1,46 @@
-﻿using Microsoft.AspNetCore.Mvc;
-using ModelContextProtocol.Protocol.Types;
-using System.Collections.Concurrent;
+using Microsoft.AspNetCore.Mvc;
 using System.Text.Json;
+using ToolAPI.Models;
+using ToolAPI.Services;
+
+namespace ToolAPI.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
 public class ToolController : ControllerBase
 {
-    private readonly ConcurrentDictionary<string, ToolDefinition> _toolRegistry;
+    private readonly IToolRegistry _toolRegistry;
+    private readonly ILogger<ToolController> _logger;
 
-    public ToolController(ConcurrentDictionary<string, ToolDefinition> toolRegistry)
+    public ToolController(IToolRegistry toolRegistry, ILogger<ToolController> logger)
     {
         _toolRegistry = toolRegistry;
+        _logger = logger;
     }
 
+    /// <summary>Returns all registered tools.</summary>
+    [HttpGet]
+    [ProducesResponseType(typeof(IReadOnlyList<ToolDefinition>), StatusCodes.Status200OK)]
+    public IActionResult GetTools() => Ok(_toolRegistry.GetAll());
+
+    /// <summary>Registers a new tool that MCP clients can invoke.</summary>
     [HttpPost]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
     public IActionResult AddTool([FromBody] AddToolRequest request)
     {
-        if (string.IsNullOrEmpty(request.Name) || string.IsNullOrEmpty(request.EndpointUrl))
-        {
-            return BadRequest("Tool name and endpoint URL are required.");
-        }
+        if (string.IsNullOrWhiteSpace(request.Name))
+            return BadRequest("Tool name is required.");
 
-        if (_toolRegistry.ContainsKey(request.Name))
-        {
-            return BadRequest($"Tool '{request.Name}' already exists.");
-        }
+        if (string.IsNullOrWhiteSpace(request.EndpointUrl))
+            return BadRequest("Endpoint URL is required.");
 
-        // Parse InputSchema JSON string to JsonElement
+        if (!Uri.TryCreate(request.EndpointUrl.Split('{')[0], UriKind.Absolute, out _))
+            return BadRequest("Endpoint URL is not a valid absolute URI.");
+
+        if (_toolRegistry.Contains(request.Name))
+            return Conflict($"Tool '{request.Name}' already exists.");
+
         JsonElement inputSchema;
         try
         {
@@ -35,7 +48,7 @@ public class ToolController : ControllerBase
         }
         catch (JsonException ex)
         {
-            return BadRequest($"Invalid InputSchema JSON: {ex.Message}");
+            return BadRequest($"Invalid InputSchemaJson: {ex.Message}");
         }
 
         var tool = new ToolDefinition
@@ -47,49 +60,21 @@ public class ToolController : ControllerBase
             EndpointUrl = request.EndpointUrl
         };
 
-        _toolRegistry.TryAdd(request.Name, tool);
-        return Ok($"Tool '{request.Name}' added successfully.");
+        _toolRegistry.TryAdd(tool);
+        _logger.LogInformation("Tool '{ToolName}' registered at {EndpointUrl}", tool.Name, tool.EndpointUrl);
+        return Ok(new { message = $"Tool '{tool.Name}' registered successfully." });
     }
-}
 
-public class ToolDefinition
-{
-    public string Name { get; set; }
-    public string Description { get; set; }
-    public JsonElement InputSchema { get; set; }
-    public ToolAnnotations Annotations { get; set; }
-    public string EndpointUrl { get; set; }
-}
+    /// <summary>Removes a registered tool by name.</summary>
+    [HttpDelete("{name}")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public IActionResult DeleteTool(string name)
+    {
+        if (!_toolRegistry.TryRemove(name))
+            return NotFound($"Tool '{name}' not found.");
 
-// Models/AddToolRequest.cs
-
-public class AddToolRequest
-{
-    public string Name { get; set; }
-    public string Description { get; set; }
-    public string InputSchemaJson { get; set; } // Accept JSON string
-    public ToolAnnotations Annotations { get; set; }
-    public string EndpointUrl { get; set; }
-}
-
-// Models/CallToolResponse.cs
-
-public class CallToolResponse
-{
-    public bool IsError { get; set; }
-    public JsonElement Content { get; set; }
-}
-
-// Models/CallToolResult.cs
-
-public class CallToolResult
-{
-    public bool IsError { get; set; }
-    public JsonElement Content { get; set; }
-}
-
-
-public class ListToolsResult
-{
-    public List<Tool> Tools { get; set; }
+        _logger.LogInformation("Tool '{ToolName}' removed.", name);
+        return Ok(new { message = $"Tool '{name}' removed successfully." });
+    }
 }

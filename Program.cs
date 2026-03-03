@@ -1,62 +1,70 @@
-using ToolAPI.Services;
 using Microsoft.OpenApi.Models;
-using System.Collections.Concurrent;
+using ToolAPI.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Add services to the container
 builder.Services.AddControllers();
-builder.Services.AddSingleton<ConcurrentDictionary<string, ToolDefinition>>();
+
+// Tool registry - thread-safe, singleton lifetime
+builder.Services.AddSingleton<IToolRegistry, ToolRegistry>();
 builder.Services.AddSingleton<CallToolHandler>();
+
+// Typed HTTP client with a default 30-second timeout
+builder.Services.AddHttpClient("ToolClient", client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(30);
+});
+
 builder.Services.AddOpenApi();
-
-
 builder.Services.AddSwaggerGen(c =>
 {
     c.SwaggerDoc("v1", new OpenApiInfo
     {
-        Title = "ToolAPI",
+        Title = "DynamicMCP",
         Version = "v1",
-        Description = "API for managing tools"
+        Description = "Register external APIs as MCP tools at runtime and expose them to any MCP client."
     });
 });
 
-builder.Services.AddMcpServer()
-    .WithHttpTransport() // Placeholder for HTTP transport
-.WithListToolsHandler((context, cancellationToken) =>
-{
-    var toolRegistry = context.Services.GetRequiredService<ConcurrentDictionary<string, ToolDefinition>>();
-    var tools = toolRegistry.Values.Select(t => new ModelContextProtocol.Protocol.Types.Tool
-    {
-        Name = t.Name,
-        Description = t.Description,
-        InputSchema = t.InputSchema,
-        Annotations = t.Annotations
-    }).ToList();
-    
-    return ValueTask.FromResult(new ModelContextProtocol.Protocol.Types.ListToolsResult { Tools = tools });
+builder.Services.AddHealthChecks();
 
-}).WithCallToolHandler((context, cancellationToken) => 
+builder.Services.AddMcpServer()
+    .WithHttpTransport()
+    .WithListToolsHandler((context, cancellationToken) =>
+    {
+        var registry = context.Services.GetRequiredService<IToolRegistry>();
+        var tools = registry.GetAll().Select(t => new ModelContextProtocol.Protocol.Types.Tool
+        {
+            Name = t.Name,
+            Description = t.Description,
+            InputSchema = t.InputSchema,
+            Annotations = t.Annotations
+        }).ToList();
+        return ValueTask.FromResult(new ModelContextProtocol.Protocol.Types.ListToolsResult { Tools = tools });
+    })
+    .WithCallToolHandler((context, cancellationToken) =>
         context.Services.GetRequiredService<CallToolHandler>().Handler(context, cancellationToken));
 
-
 var app = builder.Build();
-app.MapMcp();
 
+app.MapHealthChecks("/health");
+app.MapMcp();
 
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
     app.UseSwaggerUI(c =>
     {
-        c.SwaggerEndpoint("/swagger/v1/swagger.json", "ToolAPI v1");
-        c.RoutePrefix = string.Empty; // Set Swagger UI at the root
+        c.SwaggerEndpoint("/swagger/v1/swagger.json", "DynamicMCP v1");
+        c.RoutePrefix = string.Empty;
     });
 }
 
-// Configure the HTTP request pipeline
 app.UseRouting();
 app.UseAuthorization();
 app.MapControllers();
 
 app.Run();
+
+// Exposed for WebApplicationFactory in integration tests
+public partial class Program { }
